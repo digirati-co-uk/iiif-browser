@@ -12,10 +12,8 @@ import type {
 import { upgrade } from "@iiif/parser/upgrader";
 import { Action, createMemoryHistory, type History } from "history";
 import { createStore } from "zustand/vanilla";
-import {
-  type DigitalCollectionResource,
-  getIIIFResourceFromDigitalCollection,
-} from "../digital-collections";
+import type { DigitalCollectionResource } from "../digital-collections";
+import { resolveCollectionPage } from "../digital-collections/resolve-page";
 import type { BrowserEmitter } from "../events";
 import { routes } from "../routes";
 import { applyIdMapping } from "../utilities/apply-id-mapping";
@@ -342,7 +340,7 @@ export function createBrowserStore(options: CreateBrowserStoreOptions) {
   let requestAbortController: AbortController | undefined;
   const digitalCollectionResourceCache = new Map<
     string,
-    Promise<DigitalCollectionResource | null>
+    DigitalCollectionResource
   >();
 
   const fixedRoutes = [
@@ -377,14 +375,6 @@ export function createBrowserStore(options: CreateBrowserStoreOptions) {
       };
     }
 
-    const browserError = (_id?: string, replace?: boolean) => {
-      set({ browserState: "ERROR" });
-      if (replace) {
-        history.replace(notFound404.url);
-      } else {
-        history.push(notFound404.url);
-      }
-    };
     const browserResourceError = (
       url: string,
       error: string,
@@ -446,6 +436,10 @@ export function createBrowserStore(options: CreateBrowserStoreOptions) {
             retries: 0,
           },
         };
+      }
+      // A retried page can resolve to a different URL than the original link.
+      if (state.loaded && lastUrl && state.loaded[lastUrl]?.error) {
+        delete state.loaded[lastUrl];
       }
       set(state);
 
@@ -517,6 +511,7 @@ export function createBrowserStore(options: CreateBrowserStoreOptions) {
         requestAbortController =
           options?.abortController || new AbortController();
         const abortController = requestAbortController;
+        if (abortController.signal.aborted) return;
 
         const seedCollection = seedCollections.find(
           (collection) => collection.id === url,
@@ -552,47 +547,28 @@ export function createBrowserStore(options: CreateBrowserStoreOptions) {
           signal: abortController.signal,
         };
 
-        let digitalCollectionResource = digitalCollectionResourceCache.get(url);
-
-        // If we cached an in-flight promise from a previous request and that request was
-        // aborted, recreate the promise for this request instead of reusing it.
-        if (digitalCollectionResource) {
+        // Cache successful results only. A pending lookup belongs to the
+        // current navigation and is cancelled when a new navigation starts.
+        let resolvedDigitalCollectionResource =
+          digitalCollectionResourceCache.get(url);
+        if (!resolvedDigitalCollectionResource) {
           try {
-            await digitalCollectionResource;
-          } catch (error: any) {
-            if (error?.name === "AbortError") {
-              digitalCollectionResourceCache.delete(url);
-              digitalCollectionResource = undefined;
-            } else {
-              throw error;
+            const resolved = await resolveCollectionPage(url, fetchOptions);
+            if (abortController.signal.aborted) return;
+            if (resolved) {
+              digitalCollectionResourceCache.set(url, resolved);
+              resolvedDigitalCollectionResource = resolved;
             }
+          } catch (error) {
+            if (abortController.signal.aborted) return;
+            return browserResourceError(
+              url,
+              error instanceof Error
+                ? error.message
+                : "Could not open this link.",
+              true,
+            );
           }
-        }
-
-        if (!digitalCollectionResource) {
-          digitalCollectionResource = getIIIFResourceFromDigitalCollection(
-            url,
-            {
-              requestInitOptions: fetchOptions,
-            },
-          )
-            .then((resource) => {
-              if (!resource) {
-                digitalCollectionResourceCache.delete(url);
-              }
-
-              return resource;
-            })
-            .catch((error) => {
-              digitalCollectionResourceCache.delete(url);
-              throw error;
-            });
-          digitalCollectionResourceCache.set(url, digitalCollectionResource);
-        }
-        const resolvedDigitalCollectionResource =
-          await digitalCollectionResource;
-        if (abortController.signal.aborted) {
-          return;
         }
 
         if (resolvedDigitalCollectionResource?.resource) {
@@ -840,11 +816,8 @@ export function createBrowserStore(options: CreateBrowserStoreOptions) {
             (vault.requestStatus(url)?.loadingState === "RESOURCE_READY"
               ? get().getLoadedResource(url)
               : undefined);
-          if (existing && !force) {
+          if (existing?.resource && !existing.error && !force) {
             const resource = existing.resource;
-            if (resource === null || existing.error) {
-              return browserError();
-            }
 
             // 2. Do we have it in the Vault?
             const fullResource = vault.get<
@@ -1244,7 +1217,10 @@ export function createBrowserStore(options: CreateBrowserStoreOptions) {
     }
 
     // Check quick loading.
-    if (r.location.pathname === "/loading") {
+    if (
+      r.location.pathname === "/loading" ||
+      r.location.pathname === notFound404.url
+    ) {
       const params = new URLSearchParams(r.location.search);
       const id = params.get("id");
       if (id) {
