@@ -14,7 +14,7 @@ export function NotFoundPage() {
   const error = searchParams.get("error");
   const id = searchParams.get("id");
   const resource = useStore(store, (s) => {
-    return s.loaded[lastUrl];
+    return s.loaded[id || lastUrl];
   });
 
   if (error) {

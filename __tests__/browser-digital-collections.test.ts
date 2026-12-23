@@ -34,12 +34,7 @@ function createHistoryItem(route: string, url: string): HistoryItem {
 
 describe("browser digital collections", () => {
   it("loads a supported Leeds page as its IIIF manifest", async () => {
-    const store = createBrowserStore({
-      emitter: createEmitter({}),
-      ...baseConfig,
-      initialHistory: [createHistoryItem("/", "iiif://home")],
-      initialHistoryCursor: 0,
-    });
+    const store = createTestStore();
 
     const fetchSpy = vi
       .spyOn(globalThis, "fetch")
@@ -114,6 +109,94 @@ describe("browser digital collections", () => {
 
       expect(leedsFetches).toHaveLength(1);
       expect(manifestFetches).toHaveLength(2);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+});
+
+function createTestStore() {
+  return createBrowserStore({
+    emitter: createEmitter({}),
+    ...baseConfig,
+    initialHistory: [createHistoryItem("/", "iiif://home")],
+    initialHistoryCursor: 0,
+  });
+}
+
+describe("pasted collection page failures", () => {
+  it.each([403, 200])(
+    "does not retry an unresolved HTML page as JSON (HTTP %i)",
+    async (status) => {
+      const store = createTestStore();
+      const fetchSpy = vi
+        .spyOn(globalThis, "fetch")
+        .mockResolvedValue(
+          new Response("<html>No manifest</html>", { status }),
+        );
+      try {
+        await store.getState().loadResource(leedsUrl);
+        expect(fetchSpy).toHaveBeenCalledTimes(1);
+        expect(store.getState().omnibarValue).toBe(leedsUrl);
+        expect(store.getState().loaded[leedsUrl]?.error).toContain(
+          "direct IIIF manifest URL",
+        );
+        expect(
+          new URLSearchParams(store.getState().history.location.search).get(
+            "id",
+          ),
+        ).toBe(leedsUrl);
+        await store.getState().resolve(leedsUrl);
+        expect(store.getState().history.location.pathname).toBe("/loading");
+      } finally {
+        fetchSpy.mockRestore();
+      }
+    },
+  );
+
+  it("aborts a stalled lookup and permits retrying the same link", async () => {
+    vi.useFakeTimers();
+    const store = createTestStore();
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementationOnce(() => new Promise<Response>(() => {}))
+      .mockResolvedValueOnce(new Response(`<p>Manifest: ${manifestUrl}</p>`))
+      .mockResolvedValueOnce(
+        Response.json({ id: manifestUrl, type: "Manifest", items: [] }),
+      );
+    try {
+      const pending = store.getState().loadResource(leedsUrl);
+      await vi.advanceTimersByTimeAsync(10_000);
+      await pending;
+      expect(fetchSpy.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
+      expect(store.getState().loaded[leedsUrl]?.error).toContain("timed out");
+      await store.getState().loadResource(leedsUrl);
+      expect(store.getState().history.location.pathname).toBe("/manifest");
+      expect(store.getState().loaded[leedsUrl]?.error).toBeUndefined();
+      expect(fetchSpy).toHaveBeenCalledTimes(3);
+    } finally {
+      fetchSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("cancels a stale lookup silently when navigating to a direct manifest", async () => {
+    const store = createTestStore();
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementationOnce(() => new Promise<Response>(() => {}))
+      .mockResolvedValueOnce(
+        Response.json({ id: manifestUrl, type: "Manifest", items: [] }),
+      );
+    try {
+      const pending = store.getState().loadResource(leedsUrl);
+      await vi.waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(1));
+      await store.getState().loadResource(manifestUrl);
+      await pending;
+      expect(fetchSpy.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
+      expect(store.getState().loaded[leedsUrl]).toBeUndefined();
+      expect(store.getState().history.location.pathname).toBe("/manifest");
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
     } finally {
       fetchSpy.mockRestore();
     }
